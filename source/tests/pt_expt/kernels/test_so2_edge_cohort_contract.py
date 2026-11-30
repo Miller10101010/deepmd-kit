@@ -118,7 +118,7 @@ def test_device_dispatch_keeps_sm80_native(monkeypatch, capability, parity):
             return torch.empty_like(u), torch.empty_like(alpha)
 
         monkeypatch.setattr(sv, "_mixing_stack_bwd_op", native)
-        monkeypatch.setattr(ecs, "cohort_backward", cohort)
+        monkeypatch.setattr(ecs, "inference_backward", cohort)
         with torch.no_grad():
             result = sv._mixing_stack_backward(
                 ctx, torch.empty(37, 2, 320, device="cuda:0"), None, None

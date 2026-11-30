@@ -225,7 +225,7 @@ def expect_cohort(monkeypatch, request) -> bool:
 
 def test_frozen_dispatch(monkeypatch, expect_cohort) -> None:
     """Require ECS on eligible devices and allow the native SM80 fallback."""
-    args = operands(37)
+    args = operands(ecs.MIN_COHORT_GRAPH_EDGES)
     go, out, z, uf, alpha, w0t, w1t, gw, *_ = args
     ctx = SimpleNamespace(
         saved_tensors=(
@@ -265,7 +265,7 @@ def test_frozen_dispatch(monkeypatch, expect_cohort) -> None:
 
 
 @pytest.mark.parametrize("backend", ["pt", "pt_expt"])
-def test_production_value_path_enters_cohort(monkeypatch, backend, expect_cohort):
+def test_small_production_value_path_stays_native(monkeypatch, backend):
     """Real level-2 convolutions follow the device policy on first backward."""
     for name in (
         "DP_TRITON_TRAIN",
@@ -322,7 +322,7 @@ def test_production_value_path_enters_cohort(monkeypatch, backend, expect_cohort
     monkeypatch.setattr(ecs, "cohort_backward", observe)
     output = conv._triton_value_path(x, cache, radial)[0]
     gradient = torch.autograd.grad(output.square().sum(), x)[0]
-    assert calls == ([True] if expect_cohort else [])
+    assert calls == []
     assert torch.isfinite(gradient).all()
 
 
@@ -367,3 +367,68 @@ def test_short_force_loss_training_matches_reference(monkeypatch):
             torch.testing.assert_close(got, expected, atol=1e-5, rtol=1e-4)
         for got, expected in zip(actual[2:], reference[2:], strict=True):
             torch.testing.assert_close(got, expected, atol=1e-5, rtol=1e-4)
+
+
+def test_compiled_inference_dispatch_uses_runtime_edges(monkeypatch):
+    routes = []
+    native, cohort = sv._mixing_stack_bwd_op, ecs.cohort_backward
+
+    def observe(fn, name):
+        def call(*args):
+            routes.append((name, args[2].shape[2]))
+            return fn(*args)
+
+        return call
+
+    monkeypatch.setattr(sv, "_mixing_stack_bwd_op", observe(native, "native"))
+    monkeypatch.setattr(ecs, "cohort_backward", observe(cohort, "ecs"))
+
+    def production(*args):
+        go, out, z, uf, alpha, w0t, w1t, gw, *_ = args
+        ctx = SimpleNamespace(
+            saved_tensors=(
+                uf,
+                alpha,
+                out,
+                z,
+                uf,
+                w0t.transpose(2, 3).contiguous(),
+                w1t.transpose(2, 3).contiguous(),
+                gw,
+            ),
+            needs_input_grad=(True, True, False, False, False, False, False, False),
+            lmax=3,
+            focus_dim=32,
+            apply_alpha=True,
+        )
+        with torch.no_grad():
+            return sv._mixing_stack_backward(ctx, go, None, None)[:2]
+
+    from torch.fx.experimental.proxy_tensor import (
+        make_fx,
+    )
+
+    with monkeypatch.context() as trace:
+        # Trace the eligible dispatch policy without changing the actual GPU compiler target.
+        trace.setattr(torch.cuda, "get_device_capability", lambda device=None: (12, 0))
+        graph = make_fx(production, tracing_mode="symbolic")(*operands(37))
+    assert (
+        sum(
+            node.target == torch.ops.sezm_triton.so2_inference_bwd.default
+            for node in graph.graph.nodes
+        )
+        == 1
+    )
+    compiled = torch.compile(graph, dynamic=True, fullgraph=True)
+    for edges in (37, 8193, ecs.MIN_COHORT_GRAPH_EDGES, 37):
+        args = operands(edges)
+        ref = native(*args)
+        got = compiled(*args)
+        for a, b in zip(got, ref, strict=True):
+            torch.testing.assert_close(a, b, atol=0, rtol=0)
+    assert routes == [
+        ("native", 37),
+        ("native", 8193),
+        ("ecs", ecs.MIN_COHORT_GRAPH_EDGES),
+        ("native", 37),
+    ]

@@ -5075,7 +5075,7 @@ def _mixing_stack_backward(ctx, grad_out, grad_z, grad_u):
     # when Triton is absent. Keep the existing optional-dependency fallback.
     if SO2_VALUE_PATH_TRITON_AVAILABLE and grad_out.is_cuda:
         from .so2_edge_cohort import (
-            cohort_backward,
+            inference_backward,
             supports_edge_cohort,
         )
 
@@ -5096,7 +5096,7 @@ def _mixing_stack_backward(ctx, grad_out, grad_z, grad_u):
             # native backward while retaining the existing path on other GPUs.
             and torch.cuda.get_device_capability(grad_out.device) != (8, 0)
         ):
-            backward_op = cohort_backward
+            backward_op = inference_backward
     grad_u0, grad_alpha = backward_op(
         grad_out,
         x_local,

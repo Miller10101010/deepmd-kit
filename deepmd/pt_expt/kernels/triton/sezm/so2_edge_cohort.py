@@ -22,6 +22,7 @@ from torch.library import (
 )
 
 COHORT_EDGES = 8192
+MIN_COHORT_GRAPH_EDGES = 4 * COHORT_EDGES
 
 
 def supports_edge_cohort(
@@ -263,3 +264,62 @@ def cohort_backward(
         grad_out, z_all, alpha, w0t, w1t, gw, gwt, COHORT_EDGES
     )
     return grad_u0, grad_alpha
+
+
+@torch.library.custom_op("sezm_triton::so2_inference_bwd", mutates_args=())
+def inference_backward(
+    grad_out: Tensor,
+    x_local: Tensor,
+    z_all: Tensor,
+    u_final: Tensor,
+    alpha: Tensor,
+    w0t: Tensor,
+    w1t: Tensor,
+    gw: Tensor,
+    gwt: Tensor,
+    lmax: int,
+    focus_dim: int,
+    apply_alpha: bool,
+) -> tuple[Tensor, Tensor]:
+    """Choose the traversal from the real edge count on every compiled call."""
+    from .so2_value_path import (
+        _mixing_stack_bwd_op,
+    )
+
+    backward = (
+        cohort_backward
+        if z_all.shape[2] >= MIN_COHORT_GRAPH_EDGES
+        else _mixing_stack_bwd_op
+    )
+    return backward(
+        grad_out,
+        x_local,
+        z_all,
+        u_final,
+        alpha,
+        w0t,
+        w1t,
+        gw,
+        gwt,
+        lmax,
+        focus_dim,
+        apply_alpha,
+    )
+
+
+@inference_backward.register_fake
+def _inference_backward_fake(
+    grad_out: Tensor,
+    x_local: Tensor,
+    z_all: Tensor,
+    u_final: Tensor,
+    alpha: Tensor,
+    w0t: Tensor,
+    w1t: Tensor,
+    gw: Tensor,
+    gwt: Tensor,
+    lmax: int,
+    focus_dim: int,
+    apply_alpha: bool,
+) -> tuple[Tensor, Tensor]:
+    return grad_out.new_empty(z_all.shape[1:]), torch.empty_like(alpha)
